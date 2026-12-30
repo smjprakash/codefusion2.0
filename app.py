@@ -4,13 +4,13 @@ import json
 import os
 import re
 import secrets
+import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone
 
-import mysql.connector
 from dotenv import load_dotenv
 from flask import Flask, jsonify, make_response, request
-from mysql.connector import Error as MySQLError
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.utils import send_from_directory
 
@@ -19,8 +19,10 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 app = Flask(__name__, static_folder=os.path.join(BASE_DIR, "public"), static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
-if os.environ.get("TRUST_PROXY", "false").lower() == "true" or os.environ.get("VERCEL") == "1":
+if os.environ.get("TRUST_PROXY", "false").lower() == "true":
     app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1)
+_DATABASE_INIT_LOCK = threading.Lock()
+_INITIALIZED_DATABASES = set()
 
 DEPARTMENTS = ["BSC CS", "BSC IT", "BSC CT", "BCA", "BSC AI&DS", "BSC CYS", "MSC SS", "MSC CS"]
 QUESTIONS = [
@@ -288,24 +290,33 @@ class APIError(Exception):
 
 
 def database_connection():
-    return mysql.connector.connect(
-        host=os.environ["MYSQL_HOST"],
-        port=int(os.environ.get("MYSQL_PORT", "3306")),
-        user=os.environ["MYSQL_USER"],
-        password=os.environ.get("MYSQL_PASSWORD", ""),
-        database=os.environ["MYSQL_DATABASE"],
-        connection_timeout=5,
+    configured_path = os.environ.get(
+        "SQLITE_DATABASE", os.path.join("instance", "codefusion.sqlite")
     )
+    database_path = (
+        configured_path if os.path.isabs(configured_path)
+        else os.path.join(BASE_DIR, configured_path)
+    )
+    os.makedirs(os.path.dirname(database_path), exist_ok=True)
+    connection = sqlite3.connect(database_path, timeout=10)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout = 10000")
+    try:
+        with _DATABASE_INIT_LOCK:
+            if database_path not in _INITIALIZED_DATABASES:
+                with open(os.path.join(BASE_DIR, "database", "setup.sql"), encoding="utf-8") as schema:
+                    connection.executescript(schema.read())
+                _INITIALIZED_DATABASES.add(database_path)
+    except Exception:
+        connection.close()
+        raise
+    return connection
 
 
 def query_database(sql, params=()):
     connection = database_connection()
     try:
-        cursor = connection.cursor(dictionary=True)
-        cursor.execute(sql, params)
-        rows = cursor.fetchall()
-        cursor.close()
-        return rows
+        return [dict(row) for row in connection.execute(sql, params).fetchall()]
     finally:
         connection.close()
 
@@ -313,13 +324,11 @@ def query_database(sql, params=()):
 def execute_database(sql, params=()):
     connection = database_connection()
     try:
-        cursor = connection.cursor()
-        cursor.execute(sql, params)
+        cursor = connection.execute(sql, params)
         affected = cursor.rowcount
         connection.commit()
-        cursor.close()
         return affected
-    except Exception:
+    except sqlite3.Error:
         connection.rollback()
         raise
     finally:
@@ -349,7 +358,7 @@ def get_attempt():
     if re.fullmatch(r"[A-Za-z0-9_]{64}", token) is None:
         return None
     rows = query_database(
-        "SELECT id, student, state, status, score, qualified, version FROM codefusion_attempts WHERE token_hash = %s LIMIT 1",
+        "SELECT id, student, state, status, score, qualified, version FROM codefusion_attempts WHERE token_hash = ? LIMIT 1",
         (token_hash(token),),
     )
     return rows[0] if rows else None
@@ -357,11 +366,11 @@ def get_attempt():
 
 def save_attempt(row, state):
     submitted_at = (
-        datetime.fromtimestamp(state["finishedAt"] / 1000, timezone.utc).replace(tzinfo=None)
+        datetime.fromtimestamp(state["finishedAt"] / 1000, timezone.utc).isoformat()
         if state["finished"] else None
     )
     affected = execute_database(
-        "UPDATE codefusion_attempts SET state = %s, status = %s, score = %s, submitted_at = %s, version = version + 1 WHERE id = %s AND version = %s",
+        "UPDATE codefusion_attempts SET state = ?, status = ?, score = ?, submitted_at = ?, version = version + 1 WHERE id = ? AND version = ?",
         (
             json.dumps(state), "submitted" if state["finished"] else "active",
             state["score"], submitted_at, row["id"], row["version"],
@@ -403,17 +412,16 @@ def origin_is_same():
 
 
 def configuration_error():
-    required = ("ADMIN_PASSWORD", "SESSION_SECRET", "MYSQL_HOST", "MYSQL_USER", "MYSQL_DATABASE")
+    required = ("ADMIN_PASSWORD", "SESSION_SECRET")
     if any(not os.environ.get(key) for key in required):
         return True
     if len(os.environ["ADMIN_PASSWORD"]) < 24 or len(os.environ["SESSION_SECRET"]) < 32:
         return True
     try:
-        port = int(os.environ.get("MYSQL_PORT", "3306"))
         duration = int(os.environ.get("QUESTION_SECONDS", "300"))
     except ValueError:
         return True
-    return not 1 <= port <= 65535 or duration <= 0
+    return duration <= 0
 
 
 @app.route("/")
@@ -423,6 +431,11 @@ def home():
 
 @app.route("/api/contest", methods=["GET", "POST"])
 def contest_api():
+    if os.environ.get("VERCEL") == "1":
+        return json_response(
+            {"error": "SQLite needs persistent storage. Deploy this app to a host with a persistent disk."},
+            503,
+        )
     if configuration_error():
         return json_response({"error": "Competition server is not configured. Contact the evaluator."}, 503)
     if request.method == "POST":
@@ -502,7 +515,7 @@ def contest_api():
                 ):
                     return json_response({"error": "Invalid selection."}, 400)
                 changed = execute_database(
-                    "UPDATE codefusion_attempts SET qualified = %s WHERE id = %s AND status = 'submitted'",
+                    "UPDATE codefusion_attempts SET qualified = ? WHERE id = ? AND status = 'submitted'",
                     (qualified, attempt_id),
                 )
                 return json_response({"ok": bool(changed)}, 200 if changed else 404)
@@ -524,7 +537,7 @@ def contest_api():
             execute_database(
                 "INSERT INTO codefusion_attempts "
                 "(id, register_no, token_hash, student, state, status, score) "
-                "VALUES (%s, %s, %s, %s, %s, 'active', 0)",
+                "VALUES (?, ?, ?, ?, ?, 'active', 0)",
                 (
                     str(uuid.uuid4()), student["register"], token_hash(token),
                     json.dumps(student), json.dumps(state),
@@ -555,10 +568,13 @@ def contest_api():
         return json_response({"error": str(error)}, error.status)
     except ValueError as error:
         return json_response({"error": str(error)}, 400)
-    except MySQLError as error:
-        app.logger.error("MySQL request failed: %s", error)
-        if getattr(error, "errno", None) == 1062:
+    except sqlite3.IntegrityError as error:
+        app.logger.error("SQLite integrity error: %s", error)
+        if "register_no" in str(error):
             return json_response({"error": "This register number already has an attempt."}, 409)
+        return json_response({"error": "Database request failed. Contact the evaluator."}, 503)
+    except sqlite3.Error as error:
+        app.logger.error("SQLite request failed: %s", error)
         return json_response({"error": "Database request failed. Contact the evaluator."}, 503)
 
 
@@ -579,4 +595,6 @@ def internal_error(_error):
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))
+    from waitress import serve
+
+    serve(app, host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))

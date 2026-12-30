@@ -1,4 +1,5 @@
 import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -83,9 +84,6 @@ class CompetitionTests(unittest.TestCase):
     @patch.dict(os.environ, {
         "ADMIN_PASSWORD": "test-password-only-24-characters-long",
         "SESSION_SECRET": "test-secret-only-32-characters-long",
-        "MYSQL_HOST": "localhost",
-        "MYSQL_USER": "test",
-        "MYSQL_DATABASE": "test",
         "COOKIE_SECURE": "false",
     })
     def test_api_requires_admin_auth_and_keeps_student_status_private(self):
@@ -100,6 +98,29 @@ class CompetitionTests(unittest.TestCase):
 
         response = client.post("/api/contest", json={"action": "event"})
         self.assertEqual(response.status_code, 403)
+
+    def test_start_persists_attempt_in_sqlite_and_sets_student_cookie(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = os.path.join(directory, "attempts.sqlite")
+            with patch.dict(os.environ, {
+                "ADMIN_PASSWORD": "test-password-only-24-characters-long",
+                "SESSION_SECRET": "test-secret-only-32-characters-long",
+                "SQLITE_DATABASE": database_path,
+                "COOKIE_SECURE": "false",
+            }):
+                client = competition.app.test_client()
+                response = client.post(
+                    "/api/contest",
+                    json={"action": "start", "student": self.student},
+                    headers={"Origin": "http://localhost"},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json()["status"], "active")
+                self.assertIn("cf_student=", response.headers["Set-Cookie"])
+
+                status = client.get("/api/contest?action=status")
+                self.assertEqual(status.status_code, 200)
+                self.assertEqual(status.get_json()["status"], "active")
 
 
 if __name__ == "__main__":
