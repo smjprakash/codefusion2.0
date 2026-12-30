@@ -31,7 +31,9 @@ Flask application for the CodeFusion competition. The existing browser UI remain
 
 ## Deployment and security
 
-Run the app behind an HTTPS reverse proxy or a WSGI server. If a trusted reverse proxy terminates TLS and forwards `X-Forwarded-Proto`, set `TRUST_PROXY=true` so Flask can validate same-origin requests correctly. Set the environment variables in the deployment platform; do not commit `.env`, credentials, or answer keys. Use a dedicated MySQL account with access only to the application database. Back up the database securely.
+Run the app behind an HTTPS reverse proxy or a WSGI server. For a trusted reverse proxy other than Vercel that terminates TLS and forwards `X-Forwarded-Proto`, set `TRUST_PROXY=true` so Flask can validate same-origin requests correctly. Set the environment variables in the deployment platform; do not commit `.env`, credentials, or answer keys. Use a dedicated MySQL account with access only to the application database. Back up the database securely.
+
+For Vercel, deploy the repository root with the Flask framework preset (also selected in `vercel.json`), leave the build command and output directory unset, and add the required `MYSQL_*`, `ADMIN_PASSWORD`, and `SESSION_SECRET` environment variables to the deployment. Vercel serves files from `public/` and runs the Flask entrypoint in `app.py`; redeploy after changing the framework preset or environment variables. The MySQL server must be reachable from Vercel.
 
 Student session tokens are stored as hashes in MySQL and delivered in HttpOnly, SameSite cookies. Evaluator access uses a signed, eight-hour HttpOnly cookie. Scores, answer keys, and rankings are not returned to student API requests. Register numbers are unique across attempts; a lost student cookie requires evaluator assistance.
 

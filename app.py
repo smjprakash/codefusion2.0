@@ -19,7 +19,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 app = Flask(__name__, static_folder=os.path.join(BASE_DIR, "public"), static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
-if os.environ.get("TRUST_PROXY", "false").lower() == "true":
+if os.environ.get("TRUST_PROXY", "false").lower() == "true" or os.environ.get("VERCEL") == "1":
     app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1)
 
 DEPARTMENTS = ["BSC CS", "BSC IT", "BSC CT", "BCA", "BSC AI&DS", "BSC CYS", "MSC SS", "MSC CS"]
