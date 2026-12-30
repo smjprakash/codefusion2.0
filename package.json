@@ -1,1 +1,0 @@
-{"name":"codefusion-stage1","private":true,"version":"2.0.0","scripts":{"test":"node --test tests/contest.test.cjs"},"engines":{"node":"22.x"}}
